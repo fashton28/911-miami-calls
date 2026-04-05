@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Miami-Dade Fire Rescue — Active Calls</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    html, body, #app { height: 100%; margin: 0; }
+    #map { width: 100%; height: 100%; }
+  </style>
+</head>
+<body class="flex flex-col h-screen bg-gray-900">
+  <!-- Header -->
+  <header class="bg-gray-900 border-b border-gray-700 px-4 py-3 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <div class="w-3 h-3 rounded-full bg-red-500 animate-pulse"></div>
+      <h1 class="text-white text-lg font-semibold">Miami-Dade Fire Rescue — Active Calls</h1>
+    </div>
+    <div class="flex items-center gap-4 text-sm text-gray-400">
+      <span id="callCount">— calls</span>
+      <span>Updated: <span id="lastUpdated">—</span></span>
+    </div>
+  </header>
+
+  <!-- Map -->
+  <div id="map" class="flex-1"></div>
+
+  <!-- Legend -->
+  <div class="absolute bottom-6 left-4 bg-gray-900/90 backdrop-blur rounded-lg p-3 text-xs text-gray-300 border border-gray-700">
+    <div class="font-semibold text-white mb-2">Incident Types</div>
+    <div class="flex flex-col gap-1">
+      <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-red-600 inline-block"></span> Fire</div>
+      <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-blue-500 inline-block"></span> Medical</div>
+      <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-orange-500 inline-block"></span> Traffic Accident</div>
+      <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-yellow-400 inline-block"></span> Fire Alarm</div>
+      <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-purple-500 inline-block"></span> Explosive/Hazmat</div>
+      <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-gray-400 inline-block"></span> Other</div>
+    </div>
+  </div>
+
+  <script>
+    let map;
+    let markers = [];
+    let infoWindow;
+    let geocoder;
+
+    // --- Geocode cache using localStorage ---
+    const GEO_CACHE_KEY = 'fd-callstream-geocache';
+
+    function getGeoCache() {
+      try {
+        return JSON.parse(localStorage.getItem(GEO_CACHE_KEY)) || {};
+      } catch {
+        return {};
+      }
+    }
+
+    function setGeoCache(cache) {
+      localStorage.setItem(GEO_CACHE_KEY, JSON.stringify(cache));
+    }
+
+    function cleanAddress(raw) {
+      let addr = raw.trim();
+      // Remove "BLOCK & "
+      addr = addr.replace(/\bBLOCK\s*&\s*/i, '');
+      // Replace "/" with "&" for intersections
+      addr = addr.replace(/\s*\/\s*/g, ' & ');
+      // Remove "EXPY"
+      addr = addr.replace(/\bEXPY\b/gi, '').replace(/\s{2,}/g, ' ').trim();
+      return addr + ', Miami-Dade County, FL';
+    }
+
+    function sleep(ms) {
+      return new Promise((r) => setTimeout(r, ms));
+    }
+
+    async function geocodeAddress(rawAddress) {
+      const cleaned = cleanAddress(rawAddress);
+      const cache = getGeoCache();
+
+      if (cache[cleaned] !== undefined) {
+        return cache[cleaned]; // return cached coords or null
+      }
+
+      // Retry loop for rate limiting
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const result = await new Promise((resolve) => {
+          geocoder.geocode({ address: cleaned }, (results, status) => {
+            if (status === 'OK' && results[0]) {
+              const loc = results[0].geometry.location;
+              resolve({ lat: loc.lat(), lng: loc.lng() });
+            } else if (status === 'OVER_QUERY_LIMIT') {
+              resolve('RATE_LIMITED');
+            } else {
+              console.warn(`Geocode failed for "${cleaned}": ${status}`);
+              resolve(null);
+            }
+          });
+        });
+
+        if (result === 'RATE_LIMITED') {
+          console.log(`Rate limited, waiting ${(attempt + 1) * 1000}ms before retry...`);
+          await sleep((attempt + 1) * 1000);
+          continue;
+        }
+
+        // Cache the result (coords or null)
+        cache[cleaned] = result;
+        setGeoCache(cache);
+        return result;
+      }
+
+      // All retries exhausted
+      cache[cleaned] = null;
+      setGeoCache(cache);
+      return null;
+    }
+
+    // --- Marker helpers ---
+    function getMarkerColor(incType) {
+      const type = incType.toUpperCase();
+      if (type.includes('FIRE') && !type.includes('ALARM')) return '#DC2626';
+      if (type.includes('MEDICAL')) return '#3B82F6';
+      if (type.includes('TRAFFIC') || type.includes('ACCIDENT')) return '#F97316';
+      if (type.includes('ALARM')) return '#FACC15';
+      if (type.includes('EXPLO') || type.includes('HAZMAT')) return '#A855F7';
+      return '#9CA3AF';
+    }
+
+    function createMarkerIcon(color) {
+      return {
+        path: google.maps.SymbolPath.CIRCLE,
+        fillColor: color,
+        fillOpacity: 0.9,
+        strokeColor: '#ffffff',
+        strokeWeight: 2,
+        scale: 10,
+      };
+    }
+
+    function clearMarkers() {
+      markers.forEach((m) => m.setMap(null));
+      markers = [];
+    }
+
+    function addMarker(call, coords) {
+      const color = getMarkerColor(call.incType);
+      const marker = new google.maps.Marker({
+        position: coords,
+        map,
+        icon: createMarkerIcon(color),
+        title: call.incType,
+      });
+
+      marker.addListener('click', () => {
+        infoWindow.setContent(`
+          <div style="font-family: system-ui; padding: 4px; min-width: 200px;">
+            <div style="font-weight: 700; font-size: 14px; margin-bottom: 6px; color: ${color};">
+              ${call.incType}
+            </div>
+            <div style="font-size: 13px; color: #374151; margin-bottom: 4px;">
+              <strong>Time:</strong> ${call.rcvd}
+            </div>
+            <div style="font-size: 13px; color: #374151; margin-bottom: 4px;">
+              <strong>Address:</strong> ${call.address}
+            </div>
+            <div style="font-size: 13px; color: #374151;">
+              <strong>Units:</strong> ${call.units}
+            </div>
+          </div>
+        `);
+        infoWindow.open(map, marker);
+      });
+
+      markers.push(marker);
+    }
+
+    // --- Main load ---
+    async function loadCalls() {
+      try {
+        const res = await fetch('/api/calls');
+        const data = await res.json();
+
+        if (data.lastUpdated) {
+          const d = new Date(data.lastUpdated);
+          document.getElementById('lastUpdated').textContent = d.toLocaleTimeString();
+        }
+
+        const calls = data.calls || [];
+        document.getElementById('callCount').textContent = `${calls.length} calls`;
+
+        clearMarkers();
+
+        // Geocode all calls with delay to avoid rate limits
+        const cache = getGeoCache();
+        for (const call of calls) {
+          const needsFetch = cache[cleanAddress(call.address)] === undefined;
+          const coords = await geocodeAddress(call.address);
+          if (coords) {
+            addMarker(call, coords);
+          }
+          // Delay between uncached requests to avoid OVER_QUERY_LIMIT
+          if (needsFetch) {
+            await sleep(300);
+          }
+        }
+      } catch (err) {
+        console.error('Failed to load calls:', err);
+      }
+    }
+
+    async function initMap() {
+      map = new google.maps.Map(document.getElementById('map'), {
+        center: { lat: 25.76, lng: -80.19 },
+        zoom: 11,
+        styles: [
+          { elementType: 'geometry', stylers: [{ color: '#1a1a2e' }] },
+          { elementType: 'labels.text.stroke', stylers: [{ color: '#1a1a2e' }] },
+          { elementType: 'labels.text.fill', stylers: [{ color: '#8a8a9a' }] },
+          { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#2a2a3e' }] },
+          { featureType: 'road', elementType: 'labels.text.fill', stylers: [{ color: '#6a6a7a' }] },
+          { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#0e1626' }] },
+          { featureType: 'poi', elementType: 'labels', stylers: [{ visibility: 'off' }] },
+        ],
+      });
+
+      geocoder = new google.maps.Geocoder();
+      infoWindow = new google.maps.InfoWindow();
+
+      await loadCalls();
+
+      // Auto-refresh every 5 minutes
+      setInterval(loadCalls, 5 * 60 * 1000);
+    }
+
+    // Load Google Maps API dynamically
+    async function boot() {
+      try {
+        const res = await fetch('/api/config');
+        const { apiKey } = await res.json();
+
+        const script = document.createElement('script');
+        script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&callback=initMap`;
+        script.async = true;
+        script.defer = true;
+        document.head.appendChild(script);
+      } catch (err) {
+        document.getElementById('map').innerHTML =
+          '<div class="flex items-center justify-center h-full text-red-400 text-lg">Failed to load map configuration</div>';
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
